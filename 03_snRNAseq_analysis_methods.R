@@ -1,119 +1,58 @@
-# Configure BRYOPSIS_PROJECT_ROOT as the project directory.
-# Put input files under data/ and generated files under results/.
-project_root <- normalizePath(
-  Sys.getenv("BRYOPSIS_PROJECT_ROOT", unset = "."),
-  mustWork = FALSE
-)
-data_dir <- file.path(project_root, "data")
-results_dir <- file.path(project_root, "results")
-dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+# GO analysis
+library(topGO)
+library(tidyr)
+library(purrr)
 
-go_annotation_file <- file.path(data_dir, "annotations", "C4_GO.csv")
-cluster_bulk_file <- file.path(data_dir, "bulk", "Cluster_bulk.csv")
-bulk_counts_file <- file.path(data_dir, "bulk", "231106_rawcount.txt")
-cluster_gene_list_file <- file.path(data_dir, "bulk", "Cluster2_list.txt")
-
-# GO enrichment using topGO
-gene2go_raw <- read.csv(go_annotation_file)
+# GO annotation
+gene2go_raw <- read.csv("C4_GO.csv", stringsAsFactors = FALSE)
 geneID2GO <- strsplit(gene2go_raw$GO, split = ",")
 names(geneID2GO) <- gene2go_raw$GeneID
+# BSMKO ID -> GAC ID の対応表
+# map_df: BSMKO列とGAC列を持つデータフレーム
+# BSMKO-GAC-GMH mapping
+map_df <- read.csv("BSMKO_GAC_GMH_mapping.csv",stringsAsFactors = FALSE)
+# Seurat objectに含まれる全遺伝子（BSMKO ID）
+background_BSMKO <- rownames(seu)
+# BSMKO -> GAC
+background_GAC <- map_df$GAC[match(background_BSMKO, map_df$BSMKO)]
+# NAと重複を除去
+background_GAC <- unique(background_GAC[!is.na(background_GAC)])
+# GO annotationが存在する遺伝子に限定
+all_genes <- intersect(background_GAC, names(geneID2GO))
+length(all_genes)
 
-# ---- 3. Cluster-wise topGO analysis ----
-cluster_ids <- unique(markers_filt$cluster)
-results_list <- list()
-for (cl in cluster_ids) {
-  # Extract genes assigned to the current cluster
-  genes_in_cluster <- markers_filt %>%
-    filter(cluster == cl) %>%
-    pull(gene) %>%
-    unique()
-  # Define the gene universe
-  all_genes <- unique(markers_filt$gene)
-  # binary vector: 1 = enriched gene, 0 = background
+
+# Marker geneのIDをGAC IDに変換
+markers <- FindAllMarkers(seu, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.5, test.use = "wilcox")
+markers_filt <- markers %>% filter(p_val_adj < 0.01)
+markers2 <- merge(markers_filt,map_df,by.x = "gene",by.y = "BSMKO",all.x = TRUE)
+markers2$gene <- markers2$GAC
+# 背景遺伝子に含まれるmarker geneのみを使用
+markers2 <- markers2 %>%filter(!is.na(gene), gene %in% all_genes)
+# クラスター一覧
+clusters <- sort(unique(markers2$cluster))
+# 結果保存用
+ontologies <- c("CC", "BP", "MF")
+GO_results <- list()
+
+for (cl in sort(unique(markers2$cluster))) {
+  genes_in_cluster <- unique(markers2$gene[markers2$cluster == cl])
   geneList <- factor(as.integer(all_genes %in% genes_in_cluster))
   names(geneList) <- all_genes
-  # Create the topGO data object
-  GOdata <- new("topGOdata",
-                description = paste("Cluster", cl),
-                ontology = "BP", # Choose from "BP", "MF", or "CC".
-                allGenes = geneList,
-                annot = annFUN.gene2GO,
-                gene2GO = geneID2GO)
-  # Fisher’s exact test
-  resultFisher <- runTest(GOdata, algorithm = "weight01", statistic = "fisher")
-  # Store the enrichment results in a table
-  allRes <- GenTable(GOdata, Fisher = resultFisher, topNodes = 20)
-  results_list[[paste0("Cluster_", cl)]] <- allRes
+  
+  for (ont in ontologies) {
+    GOdata <- new("topGOdata", description = paste("Cluster", cl, ont), ontology = ont, allGenes = geneList, annot = annFUN.gene2GO, gene2GO = geneID2GO)
+    resultFisher <- runTest(GOdata, algorithm = "weight01", statistic = "fisher")
+    allRes <- GenTable(GOdata, Fisher = resultFisher, topNodes = length(usedGO(GOdata)))
+    allRes$Fisher <- as.numeric(allRes$Fisher)
+    allRes <- allRes %>% dplyr::filter(Fisher < 0.05) %>% dplyr::mutate(Cluster = cl, Category = ont) %>% dplyr::select(Cluster, Category, GO.ID, Term, Annotated, Significant, Expected, Fisher)
+    GO_results[[paste(cl, ont, sep = "_")]] <- allRes
+  }
 }
 
-go_df <- bind_rows(
-  lapply(names(results_list), function(cl) {
-    df <- results_list[[cl]]
-    df$Cluster <- cl
-    df
-  })
-)
-# Convert the Fisher p-value column to numeric
-go_df <- go_df %>%
-  mutate(
-    Fisher = as.numeric(Fisher),
-    negLogP = -log10(Fisher),
-    Significant = as.numeric(Significant)
-  )
-# Keep the 20 lowest-p-value GO terms per cluster to keep the plot readable
-go_top <- go_df %>%
-  group_by(Cluster) %>%
-  slice_min(order_by = Fisher, n = 20) %>%
-  ungroup()
-write.csv(go_top, file = file.path(results_dir, "snRNAseq_BP_GO.csv"), row.names = FALSE)
+GO_results_df <- bind_rows(GO_results)
+write.csv(GO_results_df, "GO_enrichment_all_clusters.csv", row.names = FALSE)
 
-# Create the bubble plot
-ggplot(go_top, aes(
-  x = Cluster,
-  y = fct_reorder(Term, negLogP),
-  size = Significant,
-  color = negLogP
-)) +
-  geom_point(alpha = 0.8) +
-  scale_color_gradient(low = "skyblue", high = "red") +
-  scale_size(range = c(3, 10)) +
-  theme_minimal(base_size = 14) +
-  labs(
-    x = "Cluster",
-    y = "GO Term (Biological Process)",
-    color = "-log10(p)",
-    size = "Significant genes"
-  ) +
-  theme(
-    axis.text.y = element_text(size = 10),
-    axis.text.x = element_text(angle = 45, hjust = 1)
-  )
-# ---- Compare GO enrichment between clusters and bulk RNA-seq ----
-df <- read.csv(cluster_bulk_file)
-df$Term <- factor(df$Term, levels = rev(unique(df$Term)))
-df$Cluster <- factor(df$Cluster, levels = unique(df$Cluster))
-
-a <- ggplot(df, aes(x = Cluster, y = Term)) +
-  geom_point(aes(size = Annotated, color = negLogP)) +
-  scale_color_gradient(low = "lightblue", high = "red") +
-  scale_size(range = c(3, 10)) +
-  theme_bw(base_size = 14) +
-  theme(
-    axis.text.x = element_text(angle = 45, hjust = 1),
-    panel.grid.major = element_line(color = "grey90")
-  ) +
-  labs(
-    x = "Cluster",
-    y = "GO Term",
-    color = "-log10(p)",
-    size = "Annotated Genes",
-    title = "GO Enrichment Bubble Plot"
-  )
-ggsave(file.path(results_dir, "Cluster_bulk.svg"),
-       plot = a,
-       width = 12,
-       height = 9,
-       units = "in")
 
 # GSEA using cluster-enriched marker genes as gene sets against gene lists ranked by differential expression statistics from the spatial bulk RNA-seq data
 library(DESeq2)
