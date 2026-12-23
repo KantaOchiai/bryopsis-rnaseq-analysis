@@ -1,37 +1,62 @@
+# GO enrichment, reciprocal GSEA and Monocle 3 trajectory analysis
+# Run from the same project root as 01 and 02, or set BRYOPSIS_PROJECT_ROOT.
+# Run 02 first. Use a fresh R session to avoid reusing a stale rank_list.
+# Bulk sample names must encode Feather, Main_axis or Rhizoid and batch 1-4.
+# The forward GSEA section is the original Cluster 0 example. Supply a
+# whitespace-delimited list of IDs matching the bulk count matrix row names.
+# The trajectory section requires manual root selection or MONOCLE3_ROOT_NODE.
+project_root <- normalizePath(Sys.getenv("BRYOPSIS_PROJECT_ROOT", unset = "."), mustWork = TRUE)
+results_dir <- file.path(project_root, "results", "snRNAseq")
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+bulk_counts_file <- file.path(project_root, "data", "bulk", "counts.tsv")
+cluster_gene_list_file <- file.path(project_root, "data", "snRNAseq", "cluster0_genes.txt")
+go_file <- file.path(project_root, "data", "annotations", "C4_GO.csv")
+mapping_file <- file.path(project_root, "data", "annotations", "BSMKO_GAC_GMH_mapping.csv")
+gsea_file <- file.path(results_dir, "GSEA_all_clusters_all_bulk_pos_neg.csv")
+
+library(Seurat)
+library(dplyr)
+if (!exists("seu")) {
+  seu <- readRDS(file.path(results_dir, "seurat_clustered.rds"))
+}
+
 # GO analysis
 library(topGO)
 library(tidyr)
 library(purrr)
 
 # GO annotation
-gene2go_raw <- read.csv("C4_GO.csv", stringsAsFactors = FALSE)
-geneID2GO <- strsplit(gene2go_raw$GO, split = ",")
+gene2go_raw <- read.csv(go_file, stringsAsFactors = FALSE)
+geneID2GO <- strsplit(gene2go_raw$GO, split = ",[[:space:]]*")
 names(geneID2GO) <- gene2go_raw$GeneID
-# BSMKO ID -> GAC ID の対応表
-# map_df: BSMKO列とGAC列を持つデータフレーム
+# Map BSMKO IDs to GAC IDs.
+# map_df must include the BSMKO and GAC columns.
 # BSMKO-GAC-GMH mapping
-map_df <- read.csv("BSMKO_GAC_GMH_mapping.csv",stringsAsFactors = FALSE)
-# Seurat objectに含まれる全遺伝子（BSMKO ID）
+map_df <- read.csv(mapping_file, stringsAsFactors = FALSE, fileEncoding = "UTF-8-BOM")
+# Use all features in the Seurat object as the initial background (BSMKO IDs).
 background_BSMKO <- rownames(seu)
 # BSMKO -> GAC
 background_GAC <- map_df$GAC[match(background_BSMKO, map_df$BSMKO)]
-# NAと重複を除去
+# Remove missing and duplicate IDs.
 background_GAC <- unique(background_GAC[!is.na(background_GAC)])
-# GO annotationが存在する遺伝子に限定
+# Retain genes with GO annotations.
 all_genes <- intersect(background_GAC, names(geneID2GO))
+if (!length(all_genes)) {
+  stop("No matching GO background genes. Check BSMKO/GAC IDs and version suffixes in both CSV files.")
+}
 length(all_genes)
 
 
-# Marker geneのIDをGAC IDに変換
+# Convert marker IDs to GAC IDs. The GO analysis uses min.pct = 0.25 for all clusters.
 markers <- FindAllMarkers(seu, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.5, test.use = "wilcox")
-markers_filt <- markers %>% filter(p_val_adj < 0.01)
+markers_filt <- markers %>% dplyr::filter(p_val_adj < 0.01)
 markers2 <- merge(markers_filt,map_df,by.x = "gene",by.y = "BSMKO",all.x = TRUE)
 markers2$gene <- markers2$GAC
-# 背景遺伝子に含まれるmarker geneのみを使用
-markers2 <- markers2 %>%filter(!is.na(gene), gene %in% all_genes)
-# クラスター一覧
+# Retain only markers in the background gene set.
+markers2 <- markers2 %>% dplyr::filter(!is.na(gene), gene %in% all_genes)
+# List the clusters.
 clusters <- sort(unique(markers2$cluster))
-# 結果保存用
+# Store results for each ontology.
 ontologies <- c("CC", "BP", "MF")
 GO_results <- list()
 
@@ -44,14 +69,15 @@ for (cl in sort(unique(markers2$cluster))) {
     GOdata <- new("topGOdata", description = paste("Cluster", cl, ont), ontology = ont, allGenes = geneList, annot = annFUN.gene2GO, gene2GO = geneID2GO)
     resultFisher <- runTest(GOdata, algorithm = "weight01", statistic = "fisher")
     allRes <- GenTable(GOdata, Fisher = resultFisher, topNodes = length(usedGO(GOdata)))
-    allRes$Fisher <- as.numeric(allRes$Fisher)
+    # Use numeric scores so formatted values such as "< 1e-30" are not lost.
+    allRes$Fisher <- unname(topGO::score(resultFisher)[allRes$GO.ID])
     allRes <- allRes %>% dplyr::filter(Fisher < 0.05) %>% dplyr::mutate(Cluster = cl, Category = ont) %>% dplyr::select(Cluster, Category, GO.ID, Term, Annotated, Significant, Expected, Fisher)
     GO_results[[paste(cl, ont, sep = "_")]] <- allRes
   }
 }
 
 GO_results_df <- bind_rows(GO_results)
-write.csv(GO_results_df, "GO_enrichment_all_clusters.csv", row.names = FALSE)
+write.csv(GO_results_df, file.path(results_dir, "GO_enrichment_all_clusters.csv"), row.names = FALSE)
 
 
 # GSEA using cluster-enriched marker genes as gene sets against gene lists ranked by differential expression statistics from the spatial bulk RNA-seq data
@@ -116,12 +142,16 @@ rank_Rhizoid  <- rank_Rhizoid[!is.na(rank_Rhizoid)]
 summary(rank_Feather)
 summary(rank_Main)
 summary(rank_Rhizoid)
+pdf(file.path(results_dir, "rank_Rhizoid_histogram.pdf"))
 hist(rank_Rhizoid, breaks = 100)
+dev.off()
 
 #if (!require("BiocManager", quietly = TRUE)) install.packages("BiocManager")
 #BiocManager::install("fgsea")
 library(fgsea)
 cluster0_genes <- scan(cluster_gene_list_file, what = character())
+if (!any(cluster0_genes %in% names(rank_Feather)))
+  stop("No Cluster 0 IDs match the bulk ranking. Check the gene ID format.")
 fgsea_Feather <- fgsea(
   pathways = list(cluster0 = cluster0_genes),
   stats    = rank_Feather,
@@ -143,25 +173,87 @@ fgsea_Rhizoid
 
 
 
+# Fig. 2E: GSEA of Cluster 7 markers in gametes and vegetative thalli
+# Required inputs: raw gene counts with columns Mga_1 to Mga_3 and Mth_1
+# to Mth_3, and a whitespace-delimited list of Cluster 7 GAC identifiers.
+library(DESeq2)
+library(tidyverse)
+library(fgsea)
+gamete_counts_file <- file.path(project_root, "data", "gamete", "C4_rawdata.txt")
+cluster7_gene_list_file <- file.path(project_root, "data", "snRNAseq", "Cluster7_GAC.txt")
+gamete_counts <- read.delim(gamete_counts_file, row.names = 1, check.names = FALSE)
+gamete_coldata <- tibble(sample = colnames(gamete_counts)) %>%
+  mutate(
+    region = str_extract(sample, "Mga|Mth"),
+    batch = str_extract(sample, "1|2|3")
+  ) %>%
+  column_to_rownames("sample")
+if (anyNA(gamete_coldata) || ncol(gamete_counts) != 6L ||
+    !all(dim(table(gamete_coldata)) == c(2L, 3L)) ||
+    any(table(gamete_coldata) != 1L)) {
+  stop("Expected one Mga and one Mth sample for each of batches 1, 2 and 3.")
+}
+
+# Fit the batch-adjusted DESeq2 model.
+gamete_dds <- DESeqDataSetFromMatrix(
+  countData = round(as.matrix(gamete_counts)),
+  colData = gamete_coldata,
+  design = ~ batch + region
+)
+gamete_dds <- DESeq(gamete_dds)
+resultsNames(gamete_dds)
+
+# The two contrasts reverse the sign of the same Wald statistic.
+res_Mga_vs_Mth <- results(gamete_dds, contrast = c("region", "Mga", "Mth"))
+res_Mth_vs_Mga <- results(gamete_dds, contrast = c("region", "Mth", "Mga"))
+
+# Rank genes by the Wald statistic for gametes versus vegetative thalli.
+rank_Mga <- rowMeans(cbind(res_Mga_vs_Mth$stat), na.rm = TRUE)
+names(rank_Mga) <- rownames(res_Mga_vs_Mth)
+rank_Mga <- sort(rank_Mga, decreasing = TRUE)
+rank_Mga <- rank_Mga[!is.na(rank_Mga)]
+
+# Rank genes by the Wald statistic for vegetative thalli versus gametes.
+rank_Mth <- rowMeans(cbind(res_Mth_vs_Mga$stat), na.rm = TRUE)
+names(rank_Mth) <- rownames(res_Mth_vs_Mga)
+rank_Mth <- sort(rank_Mth, decreasing = TRUE)
+rank_Mth <- rank_Mth[!is.na(rank_Mth)]
+
+summary(rank_Mga)
+summary(rank_Mth)
+pdf(file.path(results_dir, "rank_Mth_histogram.pdf"))
+hist(rank_Mth, breaks = 100)
+dev.off()
+
+# Test the same Cluster 7 marker gene set against both rankings.
+cluster7_genes <- scan(cluster7_gene_list_file, what = character())
+if (!any(cluster7_genes %in% names(rank_Mga)))
+  stop("No Cluster 7 IDs match the gamete ranking. Check the gene ID format.")
+set.seed(78)
+fgsea_Mga <- fgsea(pathways = list(cluster7 = cluster7_genes), stats = rank_Mga)
+fgsea_Mth <- fgsea(pathways = list(cluster7 = cluster7_genes), stats = rank_Mth)
+print(fgsea_Mga)
+print(fgsea_Mth)
+
 # GSEA using domain-enriched genes from the spatial bulk RNA-seq data as gene sets against cluster-ranked gene lists
-ibrary(Seurat)
+library(Seurat)
 library(fgsea)
 library(ggplot2)
 library(dplyr)
 
-counts <- read.delim("Bulk_rawcount_path", row.names = 1, check.names = FALSE)
+counts <- read.delim(bulk_counts_file, row.names = 1, check.names = FALSE)
 coldata <- tibble(sample = colnames(counts)) %>% mutate(region  = str_extract(sample, "Feather|Main_axis|Rhizoid"),batch = str_extract(sample, "1|2|3|4")) %>%column_to_rownames("sample")
 
 library(DESeq2)
 dds <- DESeqDataSetFromMatrix(countData = round(as.matrix(counts)),colData   = coldata,design    = ~ batch + region)
-# 多群検定（LRT）
+# Likelihood ratio test across the three domains.
 dds <- DESeq(dds, test = "LRT", reduced = ~ batch)
 res_LRT <- results(dds)
 sig_genes <- rownames(res_LRT)[!is.na(res_LRT$padj) & res_LRT$padj < 0.05]
 vsd <- vst(dds, blind = FALSE)
 sig_genes <- intersect(sig_genes, rownames(assay(vsd)))
 mat <- assay(vsd)[sig_genes, ]
-# regionごとの平均発現
+# Calculate mean variance-stabilized expression for each domain.
 regions <- levels(colData(dds)$region)
 region_means <- sapply(regions,function(r) rowMeans(mat[, colData(dds)$region == r, drop = FALSE]))
 region_means <- region_means[complete.cases(region_means), ]
@@ -176,8 +268,8 @@ bulk_pathways <- list(SB = rownames(rm)[max_region == "Feather"],
                       MA = rownames(rm)[max_region == "Main_axis"],
                       Rhi = rownames(rm)[max_region == "Rhizoid"])
 
-# デスクトップの対応表（列名: BSMKO, GAC, GMH）
-map <- read.csv("~/Desktop/BSMKO_GAC_GMH_mapping.csv", check.names = FALSE,
+# Read the identifier mapping (columns: BSMKO, GAC, GMH).
+map <- read.csv(mapping_file, check.names = FALSE,
                 na.strings = c("", "NA"), fileEncoding = "UTF-8-BOM")
 stopifnot(all(c("BSMKO", "GAC", "GMH") %in% names(map)))
 norm_id <- function(x) sub("\\.\\d+$", "", trimws(as.character(x)))
@@ -185,7 +277,7 @@ pairs <- data.frame(alias = norm_id(unlist(map[c("BSMKO", "GAC", "GMH")], use.na
                     bsmko = norm_id(rep(map$BSMKO, 3)))
 pairs <- pairs[!is.na(pairs$alias) & nzchar(pairs$alias) & !is.na(pairs$bsmko) & nzchar(pairs$bsmko), ]
 by_id <- split(pairs$bsmko, pairs$alias)
-if (any(vapply(by_id, function(x) length(unique(x)) > 1, logical(1)))) stop("対応表に複数のBSMKO IDへ対応するIDがあります")
+if (any(vapply(by_id, function(x) length(unique(x)) > 1, logical(1)))) stop("At least one alias maps to multiple BSMKO IDs.")
 idmap <- vapply(by_id, function(x) unique(x)[1], character(1))
 
 map_path <- function(ids) {
@@ -194,29 +286,29 @@ map_path <- function(ids) {
   unique(y[!is.na(y) & y %in% rownames(seu)])
 }
 pathways_all <- lapply(bulk_pathways, map_path)
-pathway_n <- lengths(pathways_all)  # 絞り込み前に保存
+pathway_n <- lengths(pathways_all)  # Save gene-set sizes before filtering.
 pathways <- pathways_all[pathway_n > 0]
-if (!length(pathways)) stop("bulk遺伝子がseuの遺伝子IDに対応していません")
+if (!length(pathways)) stop("No bulk IDs matched the features in the Seurat object.")
 
 
-# bulkの遺伝子IDをSeuratのBSMKO IDに変換し、seuに存在する遺伝子だけ残す
+# After conversion to BSMKO IDs, keep nonempty sets of features found in the Seurat object.
 pathway_n <- lengths(pathways_all)
 pathways <- pathways_all[pathway_n > 0]
 clusters <- paste0("Cluster", 0:7)
 
-# rank_listが残っていない場合だけ、FindMarkersから再作成
+# Recompute ranks using FindMarkers only if rank_list is unavailable.
 if (!exists("rank_list") || !length(rank_list)) {
   rank_list <- setNames(lapply(as.character(0:7), function(cl) {
     deg <- FindMarkers(seu, ident.1 = cl, logfc.threshold = 0,
                        min.pct = 0, verbose = FALSE)
     fc_col <- intersect(c("avg_log2FC", "avg_logFC"), names(deg))[1]
-    if (is.na(fc_col)) stop("FindMarkers結果にlog2FC列がありません")
+    if (is.na(fc_col)) stop("No log fold-change column was found in the FindMarkers output.")
     ranks <- setNames(deg[[fc_col]], rownames(deg))
     sort(ranks[is.finite(ranks)], decreasing = TRUE)
   }), clusters)
 }
 
-# 全8クラスター×3経路をposとnegで個別に検定
+# Test positive and negative enrichment separately for eight clusters and three gene sets.
 score_types <- c("pos", "neg")
 set.seed(78)
 gsea_df <- bind_rows(lapply(score_types, function(st) {
@@ -230,11 +322,11 @@ gsea_df <- bind_rows(lapply(score_types, function(st) {
   }))
 }))
 
-# fgsea内部の経路ごとのpadjを保存し、48検定まとめたBH補正を追加
+# Preserve within-call adjusted P values and apply BH correction across all 48 tests.
 gsea_df$padj_within_call <- gsea_df$padj
 gsea_df$padj_BH48 <- p.adjust(gsea_df$pval, method = "BH", n = 48)
 
-# 48通りすべてを並べ、未計算の組み合わせやNAの理由を記録
+# Record all 48 combinations and explain missing results or estimates.
 all_gsea <- expand.grid(Cluster = clusters, pathway = names(bulk_pathways),
                         scoreType = score_types, stringsAsFactors = FALSE)
 all_gsea$mapped_gene_n <- unname(pathway_n[all_gsea$pathway])
@@ -248,54 +340,59 @@ all_gsea <- left_join(all_gsea, gsea_df,
                       by = c("Cluster", "pathway", "scoreType"))
 all_gsea$bulk_region <- c(SB = "Feather", MA = "Main_axis", Rhi = "Rhizoid")[all_gsea$pathway]
 all_gsea$NA_reason <- ifelse(!all_gsea$result_returned,
-                             ifelse(all_gsea$mapped_gene_n == 0, "対応遺伝子なし、またはseuに該当遺伝子なし",
-                                    ifelse(all_gsea$rank_overlap_n == 0, "順位付け遺伝子との重複なし",
-                                           "fgsea結果行なし")),
+                             ifelse(all_gsea$mapped_gene_n == 0, "No mapped genes in the Seurat object",
+                                    ifelse(all_gsea$rank_overlap_n == 0, "No overlap with the ranked genes",
+                                           "No result returned by fgsea")),
                              ifelse(!is.finite(all_gsea$pval) | !is.finite(all_gsea$NES),
-                                    "結果行あり。P値またはNESを推定できず", ""))
+                                    "P value or NES could not be estimated", ""))
 
-# 結果を表示
+# Display results.
 show_cols <- c("Cluster", "pathway", "bulk_region", "scoreType",
                "mapped_gene_n", "rank_overlap_n", "NES", "pval",
                "padj_BH48", "NA_reason")
 print(as.data.frame(all_gsea[, show_cols]), row.names = FALSE)
 
-# leadingEdgeのリスト列を文字列化してCSV保存
+# Convert list columns, including leadingEdge, to strings before writing the CSV.
 all_gsea_csv <- as.data.frame(all_gsea)
 list_cols <- vapply(all_gsea_csv, is.list, logical(1))
 all_gsea_csv[list_cols] <- lapply(all_gsea_csv[list_cols], function(x)
   vapply(x, function(y) paste(y, collapse = ";"), character(1)))
-write.csv(all_gsea_csv, "~/Desktop/GSEA_all_clusters_all_bulk_pos_neg.csv",
+write.csv(all_gsea_csv, gsea_file,
           row.names = FALSE, na = "")
 
 library(tidyverse)
-df <- read.csv("file_to_path", header = TRUE)
+df <- read.csv(gsea_file, header = TRUE)
 df_sig <- df %>%
-  filter(!is.na(padj_BH48), padj_BH48 < 0.05) %>%
+  dplyr::filter(!is.na(padj_BH48), padj_BH48 < 0.05) %>%
   mutate(logP = -log10(pmax(padj_BH48, 1e-50)),
          Cluster = factor(Cluster, levels = paste0("Cluster", 0:7)),
          pathway = factor(pathway, levels = c("SB", "MA", "Rhi")),
-         bulk_region = factor(bulk_region, levels = c("Gamete", "Gametophyte")))
+         bulk_region = factor(bulk_region, levels = c("Feather", "Main_axis", "Rhizoid"),
+                              labels = c("Side branch", "Main axis", "Rhizoid")))
 
-k <- ggplot(df_sig, aes(x = bulk_region, y = Cluster)) +
-  geom_point(aes(size = logP, color = NES)) +
-  scale_color_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0) +
-  scale_size(range = c(2, 8), name = "-log10(FDR)") +
-  facet_grid(. ~ pathway) +
-  theme_bw() +
-  labs(x = "Domain", y = "Cluster", color = "NES") +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1, color = "black"),
-        axis.text.y = element_text(color = "black"),
-        strip.background = element_rect(fill = "white"),
-        panel.grid.major = element_line(color = "#E5E5E5", linewidth = 0.4))
-k
-ggsave("~/Desktop/demo2.svg", plot = k, width = 12, height = 9, units = "in")
+if (nrow(df_sig) > 0L) {
+  k <- ggplot(df_sig, aes(x = bulk_region, y = Cluster)) +
+    geom_point(aes(size = logP, color = NES)) +
+    scale_color_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0) +
+    scale_size(range = c(2, 8), name = "-log10(FDR)") +
+    facet_grid(. ~ pathway) +
+    theme_bw() +
+    labs(x = "Domain", y = "Cluster", color = "NES") +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1, color = "black"),
+          axis.text.y = element_text(color = "black"),
+          strip.background = element_rect(fill = "white"),
+          panel.grid.major = element_line(color = "#E5E5E5", linewidth = 0.4))
+  k
+  ggsave(file.path(results_dir, "GSEA_all_clusters_all_bulk_pos_neg.svg"), plot = k, width = 12, height = 9, units = "in")
+} else {
+  message("No significant gene sets at BH-adjusted P < 0.05. Skipping the dot plot.")
+}
 
 
 # Monocle 3 trajectory and pseudotime analysis
-# Requires a processed Seurat object named `seu` in the current R session.
-# The workflow follows the study Methods: k = 20, resolution = 0.3,
-# and a learned graph with partitions and loops disabled.
+# Uses the Seurat object loaded above.
+# Original analysis settings: k = 20, resolution = 0.3,
+# with partitions and loops disabled during graph learning.
 suppressPackageStartupMessages({
   library(monocle3)
   library(SeuratWrappers)
@@ -418,4 +515,3 @@ saveRDS(
   cds,
   file = file.path(monocle3_output_dir, "monocle3_cell_data_set.rds")
 )
-
